@@ -1147,7 +1147,7 @@ static OAR_INLINE void rc_encode(Frequency *freq, LONG sym, DWORD *range, DWORD 
     *low = (*low) + tmp * csum;
     freqval = (DWORD)freq->count[sym] + 1UL;
     *range = tmp * freqval;
-    update_frequency(freq, sym, 1);
+    update_frequency(freq, sym, 0);
     while (((*low) & MASK) == (((*low) + (*range)) & MASK)) {
         *low = output_code(*low, out);
         *range = (*range) << 8;

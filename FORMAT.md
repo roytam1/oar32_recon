@@ -64,17 +64,18 @@ rejects paths of 256 bytes or more).
 The 16-bit word after the timestamps is stored as:
 
 ```text
-wCompAttr = (Windows file attributes) | 0x2000
+wCompAttr = (Windows file attributes) & ~0x2000
 ```
 
 The lower 13 bits (`& 0x1FFF`) are the Windows file attribute bits
 (`ARCHIVE`, `DIRECTORY`, `HIDDEN`, `SYSTEM`, `READONLY`, ...).  The upper
 three bits are format flags:
 
-* bit 13 (`0x2000`) is set for members stored by version 0.06 and later.
-  When decoding the arithmetic stream, this bit selects the `fNewType`
-  behaviour (`(wCompAttr >> 13) & 1`): after frequency rescaling every
-  frequency is forced odd (`count[i] |= 1`) to match the encoder.
+* bit 13 (`0x2000`) selects the arithmetic-coder resampling mode
+  (`fNewType`): `1` forces every rescaled frequency to be odd, `0` allows
+  even/zero counts.  The original 0.06 encoder always set this bit; the
+  reconstruction writes it as `0` (the decoder supports both modes, and
+  mode `0` gives a better compression ratio).
 * bits 14 and 15 are currently reserved/unused.
 
 The library's attribute string formatter (`a--w`) only displays the
@@ -151,7 +152,10 @@ arithmetic stream is stored in the archive member.
   `count_sum[code_size + 1]`, initially zero.  On each symbol update,
   `count[c] += 4` and `count_sum[c+1..code_size] += 4`; when
   `count_sum[code_size] >= max_sum`, counts are halved (and optionally
-  ORed with 1 for `fNewType`), and prefix sums are rebuilt.
+  ORed with 1 when `fNewType` is set), and prefix sums are rebuilt.
+  The reconstruction encodes with `fNewType = 0` (legacy resampling mode)
+  and marks archive members accordingly; the decoder still accepts both
+  modes.
 * The range coder maintains 32-bit `range`, `low`, and `code`, uses
   `MIN_RANGE = 0x800`, and shifts out bytes while the top byte of `low`
   and `low + range` match or while `range < MIN_RANGE`.

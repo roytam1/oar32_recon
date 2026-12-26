@@ -1194,7 +1194,7 @@ static void add_file(HWND hMsgBoxOwner, HANDLE hFile, DWORD dwExeSize,
             write_bytes(hFile, &compNameLenByte, 1, &dummy);
             write_bytes(hFile, compname, (DWORD)compnameLen, &dummy);
             write_bytes(hFile, fileTime, 24, &dummy);
-            wCompAttr = (WORD)(GetFileAttributesA(FileName) | 0x2000);
+            wCompAttr = (WORD)((DWORD)GetFileAttributesA(FileName) & ~0x2000UL);
             write_bytes(hFile, &wCompAttr, 2, &dummy);
             {
                 DWORD loSize;
@@ -1244,7 +1244,7 @@ static void add_file(HWND hMsgBoxOwner, HANDLE hFile, DWORD dwExeSize,
             write_bytes(hFile, &compNameLenByte, 1, &dummy);
             write_bytes(hFile, compname, (DWORD)compnameLen, &dummy);
             write_bytes(hFile, fileTime, 24, &dummy);
-            wCompAttr = (WORD)(GetFileAttributesA(FileName) | 0x2000);
+            wCompAttr = (WORD)((DWORD)GetFileAttributesA(FileName) & ~0x2000UL);
             write_bytes(hFile, &wCompAttr, 2, &dummy);
             zero = 0;
             write_bytes(hFile, &zero, 4, &dummy);
@@ -1276,7 +1276,7 @@ static int write_folder_entry(HANDLE hFile, const char *name,
     write_bytes(hFile, &len, 1, &dummy);
     if (n > 0) write_bytes(hFile, name, (DWORD)n, &dummy);
     write_bytes(hFile, ft, 24, &dummy);
-    attr = (WORD)(GetFileAttributesA(attr_source_path) | 0x2000);
+    attr = (WORD)((DWORD)GetFileAttributesA(attr_source_path) & ~0x2000UL);
     write_bytes(hFile, &attr, 2, &dummy);
     zero = 0;
     write_bytes(hFile, &zero, 4, &dummy);
