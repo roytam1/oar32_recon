@@ -3,7 +3,7 @@
 
 CC = gcc
 WINDRES = windres
-CFLAGS = -std=c89 -pedantic -Wall -O2 -Isrc
+CFLAGS = -std=c89 -pedantic -Wall -O3 -Isrc
 LDLIBS = -limagehlp -lcomctl32 -lgdi32 -luser32 -lkernel32
 
 OBJS = src/codec.o src/core.o

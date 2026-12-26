@@ -6,6 +6,9 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include "oar.h"
 #include "oar_internal.h"
 
@@ -32,9 +35,21 @@
 #define EOF_SYM        256
 #define RC_BUF_SIZE    0x100000UL
 
+#if defined(_MSC_VER)
+#define OAR_INLINE __inline
+#elif defined(__GNUC__)
+#define OAR_INLINE __inline__
+#else
+#define OAR_INLINE
+#endif
+
 volatile LONG g_oar_thread_flag = 0;
 double g_oar_thread_rate = 0.0;
 int g_oar_is_win9x = 0;
+
+/* Reusable codec scratch space (4 MiB).  Codec stages run sequentially,
+   so one buffer is enough for all stage buffers. */
+static BYTE g_codec_work[RC_BUF_SIZE * 4];
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers                                                     */
@@ -162,12 +177,6 @@ static void write_file_bytes(HANDLE h, LPCVOID buf, DWORD n, DWORD *written)
     *written = w;
 }
 
-static void free_buf(void *p)
-{
-    if (p) {
-        VirtualFree(p, 0, MEM_RELEASE);
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* Run-length encoding                                                */
@@ -182,7 +191,9 @@ static LONG rle_encode2(const BYTE *in, BYTE *out, LONG size, LONG n,
     LONG c;
     LONG k;
     LONG m;
+    DWORD tick;
 
+    tick = 0;
     limit = in + size;
     basep = in;
     wp = out;
@@ -209,9 +220,12 @@ static LONG rle_encode2(const BYTE *in, BYTE *out, LONG size, LONG n,
             }
         }
         if (g_oar_thread_flag) return 0;
-        g_oar_thread_rate =
-            ((double)((DWORD)th * RLE_BUF_SIZE + (DWORD)(in - basep)) /
-             (double)max) * 25.0;
+        tick++;
+        if ((tick & 1023UL) == 0) {
+            g_oar_thread_rate =
+                ((double)((DWORD)th * RLE_BUF_SIZE + (DWORD)(in - basep)) /
+                 (double)max) * 25.0;
+        }
     } while (in < limit);
 
     return (LONG)(wp - out);
@@ -246,15 +260,8 @@ int oar_rle_encode(const char *infile, const char *outfile, int n)
     }
     oar_set_file_pointer64(out, 0, FILE_BEGIN);
 
-    inbuf = (BYTE *)VirtualAlloc(NULL, RLE_BUF_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    outbuf = (BYTE *)VirtualAlloc(NULL, RLE_BUF_SIZE << 1, MEM_COMMIT, PAGE_READWRITE);
-    if (!inbuf || !outbuf) {
-        free_buf(inbuf);
-        free_buf(outbuf);
-        CloseHandle(in);
-        CloseHandle(out);
-        return 0;
-    }
+    inbuf = g_codec_work;
+    outbuf = g_codec_work + RLE_BUF_SIZE;
 
     i = 0;
     do {
@@ -268,8 +275,6 @@ int oar_rle_encode(const char *infile, const char *outfile, int n)
         i++;
     } while (read_size == RLE_BUF_SIZE);
 
-    free_buf(inbuf);
-    free_buf(outbuf);
     CloseHandle(in);
     CloseHandle(out);
     return 1;
@@ -283,7 +288,9 @@ static LONG rle_decode2(const BYTE *in, BYTE *out, LONG size, LONG n,
     BYTE *wp;
     LONG c;
     LONG k;
+    DWORD tick;
 
+    tick = 0;
     limit = in + size;
     basep = in;
     wp = out;
@@ -307,9 +314,12 @@ static LONG rle_decode2(const BYTE *in, BYTE *out, LONG size, LONG n,
             k--;
         }
         if (g_oar_thread_flag) return 0;
-        g_oar_thread_rate =
-            ((double)((DWORD)(sum_before + (DWORD)(in - basep))) /
-             (double)max) * 25.0 + 75.0;
+        tick++;
+        if ((tick & 1023UL) == 0) {
+            g_oar_thread_rate =
+                ((double)((DWORD)(sum_before + (DWORD)(in - basep))) /
+                 (double)max) * 25.0 + 75.0;
+        }
     } while (in < limit);
 
     return (LONG)(wp - out);
@@ -341,15 +351,8 @@ int oar_rle_decode(const char *infile, const char *outfile, int n)
     }
     oar_set_file_pointer64(out, 0, FILE_BEGIN);
 
-    inbuf = (BYTE *)VirtualAlloc(NULL, RLE_BUF_SIZE << 1, MEM_COMMIT, PAGE_READWRITE);
-    outbuf = (BYTE *)VirtualAlloc(NULL, RLE_BUF_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    if (!inbuf || !outbuf) {
-        free_buf(inbuf);
-        free_buf(outbuf);
-        CloseHandle(in);
-        CloseHandle(out);
-        return 0;
-    }
+    inbuf = g_codec_work;
+    outbuf = g_codec_work + (RLE_BUF_SIZE << 1);
 
     sum_before = 0;
     before_size = 0;
@@ -367,8 +370,6 @@ int oar_rle_decode(const char *infile, const char *outfile, int n)
         sum_before = sum_before + before_size + 3;
     } while (after_size == RLE_BUF_SIZE);
 
-    free_buf(inbuf);
-    free_buf(outbuf);
     CloseHandle(in);
     CloseHandle(out);
     return g_oar_thread_flag ? 2 : 1;
@@ -382,13 +383,13 @@ static BYTE sort_buffer[BS_BUF_SIZE * 2 + 16];
 static BYTE work_buffer[BS_BUF_SIZE + 16];
 static LONG index_table[BS_BUF_SIZE + 16];
 static LONG rank_table[BS_BUF_SIZE + 16];
+static DWORD bs_rank_count[CODE_SIZE_2];
+static DWORD bs_rank_sum[CODE_SIZE_2 + 1];
 static LONG g_bs_data_size = 0;
 
-static LONG bs_get_rank(LONG n)
-{
-    if (n < g_bs_data_size) return rank_table[n];
-    return rank_table[n - g_bs_data_size];
-}
+#define BS_GET_RANK(n) \
+    (((n) < g_bs_data_size) ? rank_table[(n)] : \
+                              rank_table[(n) - g_bs_data_size])
 
 static DWORD bs_rand2(DWORD maxplus1)
 {
@@ -397,29 +398,25 @@ static DWORD bs_rand2(DWORD maxplus1)
     return ((s >> 16) % maxplus1);
 }
 
-static LONG bs_get_code(LONG n)
-{
-    return ((LONG)sort_buffer[n] << 8) | (LONG)sort_buffer[n + 1];
-}
+#define BS_GET_CODE(n) \
+    (((LONG)sort_buffer[(n)] << 8) | (LONG)sort_buffer[(n) + 1])
 
 static LONG bs_rankcmp(LONG p1, LONG p2, LONG length)
 {
     LONG i;
     LONG r;
     for (i = length; i < g_bs_data_size; i += length) {
-        r = bs_get_rank(p1 + i) - bs_get_rank(p2 + i);
+        r = BS_GET_RANK(p1 + i) - BS_GET_RANK(p2 + i);
         if (r) return r;
     }
     return 0;
 }
 
-static void bs_swap(LONG a, LONG b)
-{
-    LONG tmp;
-    tmp = index_table[a];
-    index_table[a] = index_table[b];
-    index_table[b] = tmp;
-}
+#define BS_SWAP(a, b) do { \
+    LONG bs_tmp_ = index_table[(a)]; \
+    index_table[(a)] = index_table[(b)]; \
+    index_table[(b)] = bs_tmp_; \
+} while (0)
 
 static void bs_insert_sort(LONG low, LONG high, LONG length)
 {
@@ -460,7 +457,7 @@ static void bs_mquicksort(LONG low, LONG high, LONG length)
     }
 
     n = high - low + 1;
-    pivot = bs_get_rank(index_table[low + (LONG)bs_rand2((DWORD)n)] + length);
+    pivot = BS_GET_RANK(index_table[low + (LONG)bs_rand2((DWORD)n)] + length);
     i = low;
     m1 = low;
     j = high;
@@ -468,38 +465,38 @@ static void bs_mquicksort(LONG low, LONG high, LONG length)
 
     do {
         while (i <= j) {
-            k = bs_get_rank(index_table[i] + length) - pivot;
+            k = BS_GET_RANK(index_table[i] + length) - pivot;
             if (k > 0) break;
             if (k == 0) {
-                bs_swap(i, m1);
+                BS_SWAP(i, m1);
                 m1++;
             }
             i++;
         }
         while (i <= j) {
-            k = bs_get_rank(index_table[j] + length) - pivot;
+            k = BS_GET_RANK(index_table[j] + length) - pivot;
             if (k < 0) break;
             if (k == 0) {
-                bs_swap(j, m2);
+                BS_SWAP(j, m2);
                 m2--;
             }
             j--;
         }
         if (i > j) break;
-        bs_swap(i, j);
+        BS_SWAP(i, j);
         i++;
         j--;
     } while (1);
 
     k = (m1 - low) < (i - m1) ? (m1 - low) : (i - m1);
     for (l = 0; l < k; l++) {
-        bs_swap(low + l, j - l);
+        BS_SWAP(low + l, j - l);
     }
     m1 = low + i - m1;
 
     k = (high - m2) < (m2 - j) ? (high - m2) : (m2 - j);
     for (l = 0; l < k; l++) {
-        bs_swap(i + l, high - l);
+        BS_SWAP(i + l, high - l);
     }
     m2 = high - m2 + j + 1;
 
@@ -528,17 +525,13 @@ static void bs_make_rank_table(LONG size)
     LONG i;
     LONG c;
 
-    count = (DWORD *)calloc(CODE_SIZE_2, sizeof(DWORD));
-    count_sum = (DWORD *)malloc((CODE_SIZE_2 + 1) * sizeof(DWORD));
-    if (!count || !count_sum) {
-        if (count) free(count);
-        if (count_sum) free(count_sum);
-        return;
-    }
+    count = bs_rank_count;
+    count_sum = bs_rank_sum;
+    memset(count, 0, sizeof(bs_rank_count));
 
     sort_buffer[size] = sort_buffer[0];
     for (i = 0; i < size; i++) {
-        count[bs_get_code(i)]++;
+        count[BS_GET_CODE(i)]++;
     }
     count_sum[0] = 0;
     for (i = 1; i <= CODE_SIZE_2; i++) {
@@ -548,14 +541,11 @@ static void bs_make_rank_table(LONG size)
         count[i] = count[i] + count[i - 1];
     }
     for (i = size - 1; i >= 0; i--) {
-        c = bs_get_code(i);
+        c = BS_GET_CODE(i);
         count[c]--;
         index_table[count[c]] = i;
         rank_table[i] = (LONG)(count_sum[c + 1] - 1);
     }
-
-    free(count);
-    free(count_sum);
 }
 
 static void bs_ls_sort(LONG size)
@@ -713,9 +703,11 @@ static void blocksort_decode2(BYTE *buff, LONG top, LONG size, HANDLE out,
         count[buff[i]]--;
         index_table[count[buff[i]]] = i;
         if (g_oar_thread_flag) return;
-        g_oar_thread_rate =
-            ((double)((DWORD)th * (BS_BUF_SIZE + 6UL) + (DWORD)size -
-                      (DWORD)i - 1UL) / (double)max) * 25.0 + 50.0;
+        if ((i & 1023L) == 0) {
+            g_oar_thread_rate =
+                ((double)((DWORD)th * (BS_BUF_SIZE + 6UL) + (DWORD)size -
+                          (DWORD)i - 1UL) / (double)max) * 25.0 + 50.0;
+        }
     }
 
     n = index_table[top];
@@ -790,6 +782,61 @@ int oar_blocksort_decode(const char *infile, const char *outfile)
 /* Move-to-front coding                                               */
 /* ------------------------------------------------------------------ */
 
+static OAR_INLINE LONG mtf_find_byte(const BYTE *table, LONG c)
+{
+#if defined(__SSE2__) || defined(_M_X64)
+    __m128i target;
+    int k;
+    target = _mm_set1_epi8((char)c);
+    for (k = 0; k < 256; k += 16) {
+        __m128i v;
+        int mask;
+        v = _mm_loadu_si128((const __m128i *)(const void *)(table + k));
+        mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, target));
+        if (mask) {
+#if defined(__GNUC__)
+            return (LONG)(k + __builtin_ctz((unsigned)mask));
+#else
+            {
+                int b;
+                for (b = 0; b < 16; b++) {
+                    if (mask & (1 << b)) return (LONG)(k + b);
+                }
+            }
+#endif
+        }
+    }
+    return 0;
+#else
+    {
+        ULONGLONG pat;
+        ULONGLONG ones;
+        ULONGLONG highs;
+        int k;
+        pat = (ULONGLONG)(BYTE)c * ((ULONGLONG)0x01010101UL |
+              (((ULONGLONG)0x01010101UL) << 32));
+        ones = (ULONGLONG)0x01010101UL |
+               (((ULONGLONG)0x01010101UL) << 32);
+        highs = (ULONGLONG)0x80808080UL |
+                (((ULONGLONG)0x80808080UL) << 32);
+        for (k = 0; k < 256; k += 8) {
+            ULONGLONG v;
+            ULONGLONG z;
+            memcpy(&v, table + k, sizeof(v));
+            v ^= pat;
+            z = (v - ones) & ~v & highs;
+            if (z) {
+                int b;
+                for (b = 0; b < 8; b++) {
+                    if (table[k + b] == (BYTE)c) return (LONG)(k + b);
+                }
+            }
+        }
+        return 0;
+    }
+#endif
+}
+
 static void mtf_encode2(const BYTE *in, BYTE *out, LONG size, DWORD max,
                         DWORD th)
 {
@@ -803,8 +850,7 @@ static void mtf_encode2(const BYTE *in, BYTE *out, LONG size, DWORD max,
     for (i = 0; i < 256; i++) mtf_table[i] = (BYTE)i;
     for (i = 0; i < size; i++) {
         c = (LONG)(*in++);
-        j = 0;
-        while ((LONG)mtf_table[j] != c) j++;
+        j = mtf_find_byte(mtf_table, c);
         if (j == 1) {
             if (prev) {
                 mtf_table[1] = mtf_table[0];
@@ -817,9 +863,11 @@ static void mtf_encode2(const BYTE *in, BYTE *out, LONG size, DWORD max,
         *out++ = (BYTE)j;
         prev = j;
         if (g_oar_thread_flag) return;
-        g_oar_thread_rate =
-            ((double)((DWORD)th * MTF_BUF_SIZE + (DWORD)i) /
-             (double)max) * 25.0 + 50.0;
+        if ((i & 1023L) == 0) {
+            g_oar_thread_rate =
+                ((double)((DWORD)th * MTF_BUF_SIZE + (DWORD)i) /
+                 (double)max) * 25.0 + 50.0;
+        }
     }
 }
 
@@ -845,15 +893,8 @@ int oar_mtf_encode(const char *infile, const char *outfile)
     }
     oar_set_file_pointer64(out, 0, FILE_BEGIN);
 
-    inbuf = (BYTE *)VirtualAlloc(NULL, MTF_BUF_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    outbuf = (BYTE *)VirtualAlloc(NULL, MTF_BUF_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    if (!inbuf || !outbuf) {
-        free_buf(inbuf);
-        free_buf(outbuf);
-        CloseHandle(in);
-        CloseHandle(out);
-        return 0;
-    }
+    inbuf = g_codec_work;
+    outbuf = g_codec_work + MTF_BUF_SIZE;
 
     i = 0;
     do {
@@ -865,8 +906,6 @@ int oar_mtf_encode(const char *infile, const char *outfile)
         i++;
     } while (read_size == MTF_BUF_SIZE);
 
-    free_buf(inbuf);
-    free_buf(outbuf);
     CloseHandle(in);
     CloseHandle(out);
     return 1;
@@ -898,9 +937,11 @@ static void mtf_decode2(const BYTE *in, BYTE *out, LONG size, DWORD max,
         *out++ = (BYTE)c;
         prev = j;
         if (g_oar_thread_flag) return;
-        g_oar_thread_rate =
-            ((double)((DWORD)th * MTF_BUF_SIZE + (DWORD)i) /
-             (double)max) * 25.0 + 25.0;
+        if ((i & 1023L) == 0) {
+            g_oar_thread_rate =
+                ((double)((DWORD)th * MTF_BUF_SIZE + (DWORD)i) /
+                 (double)max) * 25.0 + 25.0;
+        }
     }
 }
 
@@ -930,15 +971,8 @@ int oar_mtf_decode(const char *infile, const char *outfile)
     }
     oar_set_file_pointer64(out, 0, FILE_BEGIN);
 
-    inbuf = (BYTE *)VirtualAlloc(NULL, MTF_BUF_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    outbuf = (BYTE *)VirtualAlloc(NULL, MTF_BUF_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    if (!inbuf || !outbuf) {
-        free_buf(inbuf);
-        free_buf(outbuf);
-        CloseHandle(in);
-        CloseHandle(out);
-        return 0;
-    }
+    inbuf = g_codec_work;
+    outbuf = g_codec_work + MTF_BUF_SIZE;
 
     i = 0;
     do {
@@ -950,8 +984,6 @@ int oar_mtf_decode(const char *infile, const char *outfile)
         i++;
     } while (read_size == MTF_BUF_SIZE);
 
-    free_buf(inbuf);
-    free_buf(outbuf);
     CloseHandle(in);
     CloseHandle(out);
     return 1;
@@ -981,30 +1013,26 @@ static DWORD g_l_pos;
 static DWORD g_s_pos;
 static DWORD g_rc_all_size;
 
-static Frequency *init_frequency(LONG size, LONG max)
-{
-    Frequency *freq;
-    LONG i;
+static Frequency g_freq_012_store[GR1_3];
+static WORD g_freq_012_count[GR1_3 * GR1];
+static WORD g_freq_012_sum[GR1_3 * (GR1 + 1)];
+static Frequency g_freq_first_store;
+static WORD g_freq_first_count[GR2];
+static WORD g_freq_first_sum[GR2 + 1];
+static Frequency g_freq_second_store[GR2];
+static WORD g_freq_second_count[254];
+static WORD g_freq_second_sum[261];
 
-    freq = (Frequency *)malloc(sizeof(Frequency));
-    if (!freq) return NULL;
+static void init_frequency_static(Frequency *freq, WORD *count,
+                                  WORD *count_sum, LONG size, LONG max)
+{
     freq->code_size = (WORD)size;
     freq->max_sum = (WORD)max;
-    freq->count = (WORD *)VirtualAlloc(NULL, (SIZE_T)size * sizeof(WORD),
-                                       MEM_COMMIT, PAGE_READWRITE);
-    freq->count_sum = (WORD *)VirtualAlloc(NULL, (SIZE_T)(size + 1) * sizeof(WORD),
-                                           MEM_COMMIT, PAGE_READWRITE);
-    if (!freq->count || !freq->count_sum) {
-        if (freq->count) VirtualFree(freq->count, 0, MEM_RELEASE);
-        if (freq->count_sum) VirtualFree(freq->count_sum, 0, MEM_RELEASE);
-        free(freq);
-        return NULL;
-    }
-    freq->count_sum[0] = 0;
-    for (i = 0; i < size; i++) {
-        freq->count[i] = 0;
-    }
-    return freq;
+    freq->count = count;
+    freq->count_sum = count_sum;
+    memset(count, 0, (size_t)size * sizeof(WORD));
+    memset(count_sum, 0, (size_t)(size + 1) * sizeof(WORD));
+    count_sum[0] = 0;
 }
 
 static void init_global(void)
@@ -1012,6 +1040,8 @@ static void init_global(void)
     LONG i;
     LONG j;
     LONG k;
+    LONG off_count;
+    LONG off_sum;
 
     i = 0;
     j = 0;
@@ -1025,59 +1055,63 @@ static void init_global(void)
         i++;
     }
     for (i = 0; i < GR1_3; i++) {
-        freq_012[i] = init_frequency(GR1, MAX_SUM1);
+        init_frequency_static(&g_freq_012_store[i],
+                              &g_freq_012_count[i * GR1],
+                              &g_freq_012_sum[i * (GR1 + 1)],
+                              GR1, MAX_SUM1);
+        freq_012[i] = &g_freq_012_store[i];
     }
-    freq_first = init_frequency(GR2, MAX_SUM2);
+    init_frequency_static(&g_freq_first_store, g_freq_first_count,
+                          g_freq_first_sum, GR2, MAX_SUM2);
+    freq_first = &g_freq_first_store;
+    off_count = 0;
+    off_sum = 0;
     for (i = 1; i < GR2; i++) {
-        freq_second[i] = init_frequency(1L << i, MAX_SUM3);
+        LONG size;
+        size = 1L << i;
+        init_frequency_static(&g_freq_second_store[i],
+                              &g_freq_second_count[off_count],
+                              &g_freq_second_sum[off_sum],
+                              size, MAX_SUM3);
+        freq_second[i] = &g_freq_second_store[i];
+        off_count += size;
+        off_sum += size + 1;
     }
     freq_second[0] = NULL;
 }
 
 static void free_frequency(void)
 {
-    LONG i;
-
-    for (i = 0; i < GR1_3; i++) {
-        if (freq_012[i]) {
-            if (freq_012[i]->count) VirtualFree(freq_012[i]->count, 0, MEM_RELEASE);
-            if (freq_012[i]->count_sum) VirtualFree(freq_012[i]->count_sum, 0, MEM_RELEASE);
-            free(freq_012[i]);
-            freq_012[i] = NULL;
-        }
-    }
-    for (i = 1; i < GR2; i++) {
-        if (freq_second[i]) {
-            if (freq_second[i]->count) VirtualFree(freq_second[i]->count, 0, MEM_RELEASE);
-            if (freq_second[i]->count_sum) VirtualFree(freq_second[i]->count_sum, 0, MEM_RELEASE);
-            free(freq_second[i]);
-            freq_second[i] = NULL;
-        }
-    }
-    if (freq_first) {
-        if (freq_first->count) VirtualFree(freq_first->count, 0, MEM_RELEASE);
-        if (freq_first->count_sum) VirtualFree(freq_first->count_sum, 0, MEM_RELEASE);
-        free(freq_first);
-        freq_first = NULL;
-    }
+    /* Frequency tables are static and reset by init_global(). */
 }
-
-static void update_frequency(Frequency *freq, LONG c, int fNewType)
+static OAR_INLINE void update_frequency(Frequency *freq, LONG c, int fNewType)
 {
     LONG size;
     WORD *count;
     WORD *count_sum;
     LONG i;
+    ULONGLONG add4;
 
     size = (LONG)freq->code_size;
     count = freq->count;
     count_sum = freq->count_sum;
     count[c] = (WORD)(count[c] + INC);
-    do {
-        c++;
-        if (c > size) break;
-        count_sum[c] = (WORD)(count_sum[c] + INC);
-    } while (1);
+    add4 = ((ULONGLONG)INC) |
+           (((ULONGLONG)INC) << 16) |
+           (((ULONGLONG)INC) << 32) |
+           (((ULONGLONG)INC) << 48);
+    i = c + 1;
+    while (i + 3 <= size) {
+        ULONGLONG v;
+        memcpy(&v, count_sum + i, sizeof(v));
+        v += add4;
+        memcpy(count_sum + i, &v, sizeof(v));
+        i += 4;
+    }
+    while (i <= size) {
+        count_sum[i] = (WORD)(count_sum[i] + INC);
+        i++;
+    }
     if (count_sum[size] >= freq->max_sum) {
         count_sum[0] = 0;
         for (i = 0; i < size; i++) {
@@ -1087,8 +1121,7 @@ static void update_frequency(Frequency *freq, LONG c, int fNewType)
         }
     }
 }
-
-static DWORD output_code(DWORD low, HANDLE out)
+static OAR_INLINE DWORD output_code(DWORD low, HANDLE out)
 {
     DWORD dummy;
     g_code_buffer[g_code_pos] = (BYTE)(low >> 24);
@@ -1100,7 +1133,7 @@ static DWORD output_code(DWORD low, HANDLE out)
     return low << 8;
 }
 
-static void rc_encode(Frequency *freq, LONG sym, DWORD *range, DWORD *low,
+static OAR_INLINE void rc_encode(Frequency *freq, LONG sym, DWORD *range, DWORD *low,
                       HANDLE out)
 {
     DWORD tmp;
@@ -1166,17 +1199,8 @@ int oar_coding012_encode(const char *infile, const char *outfile)
     c00 = 0;
     c000 = 0;
     init_global();
-    buffer = (BYTE *)malloc(RC_BUF_SIZE);
-    g_code_buffer = (BYTE *)malloc(RC_BUF_SIZE);
-    if (!buffer || !g_code_buffer) {
-        if (buffer) free(buffer);
-        if (g_code_buffer) free(g_code_buffer);
-        g_code_buffer = NULL;
-        free_frequency();
-        CloseHandle(in);
-        CloseHandle(out);
-        return 0;
-    }
+    buffer = g_codec_work;
+    g_code_buffer = g_codec_work + RC_BUF_SIZE;
     pos = RC_BUF_SIZE;
     g_code_pos = 0;
     all_size = 0;
@@ -1214,8 +1238,10 @@ int oar_coding012_encode(const char *infile, const char *outfile)
         }
 
         if (g_oar_thread_flag) goto thread_end;
-        g_oar_thread_rate =
-            ((double)all_size / (double)fsize) * 25.0 + 75.0;
+        if ((all_size & 1023UL) == 0) {
+            g_oar_thread_rate =
+                ((double)all_size / (double)fsize) * 25.0 + 75.0;
+        }
     } while (c != EOF_SYM);
 
     for (i = 0; i < 4; i++) {
@@ -1227,13 +1253,11 @@ thread_end:
     CloseHandle(in);
     CloseHandle(out);
     free_frequency();
-    free(buffer);
-    free(g_code_buffer);
     g_code_buffer = NULL;
     return 1;
 }
 
-static LONG search_code(Frequency *freq, WORD value)
+static OAR_INLINE LONG search_code(Frequency *freq, WORD value)
 {
     LONG c;
     LONG size;
@@ -1268,7 +1292,7 @@ static LONG search_code(Frequency *freq, WORD value)
     return c;
 }
 
-static int rc_decode(Frequency *freq, LONG *c, DWORD *range, DWORD *low,
+static OAR_INLINE int rc_decode(Frequency *freq, LONG *c, DWORD *range, DWORD *low,
                      DWORD *code, HANDLE in, int fNewType)
 {
     DWORD tmp;
@@ -1347,19 +1371,13 @@ int oar_coding012_decode(const char *infile, const char *outfile, int fNewType)
     c0 = 0;
     c00 = 0;
     c000 = 0;
-    g_l_buffer = (BYTE *)calloc(RC_BUF_SIZE, 1);
-    g_s_buffer = (BYTE *)calloc(RC_BUF_SIZE, 1);
-    if (!g_l_buffer || !g_s_buffer) {
-        if (g_l_buffer) free(g_l_buffer);
-        if (g_s_buffer) free(g_s_buffer);
-        g_l_buffer = NULL;
-        g_s_buffer = NULL;
-        CloseHandle(in);
-        CloseHandle(out);
-        return 0;
-    }
+    g_l_buffer = g_codec_work;
+    g_s_buffer = g_codec_work + RC_BUF_SIZE;
     init_global();
     read_file_bytes(in, g_l_buffer, RC_BUF_SIZE, &dummy);
+    if (dummy < RC_BUF_SIZE) {
+        memset(g_l_buffer + dummy, 0, RC_BUF_SIZE - dummy);
+    }
     code = ((DWORD)g_l_buffer[0] << 24) |
            ((DWORD)g_l_buffer[1] << 16) |
            ((DWORD)g_l_buffer[2] << 8) |
@@ -1375,8 +1393,6 @@ int oar_coding012_decode(const char *infile, const char *outfile, int fNewType)
             CloseHandle(in);
             CloseHandle(out);
             free_frequency();
-            free(g_l_buffer);
-            free(g_s_buffer);
             g_l_buffer = NULL;
             g_s_buffer = NULL;
             return 0;
@@ -1389,8 +1405,6 @@ int oar_coding012_decode(const char *infile, const char *outfile, int fNewType)
                 CloseHandle(in);
                 CloseHandle(out);
                 free_frequency();
-                free(g_l_buffer);
-                free(g_s_buffer);
                 g_l_buffer = NULL;
                 g_s_buffer = NULL;
                 return 0;
@@ -1412,8 +1426,6 @@ int oar_coding012_decode(const char *infile, const char *outfile, int fNewType)
                 CloseHandle(in);
                 CloseHandle(out);
                 free_frequency();
-                free(g_l_buffer);
-                free(g_s_buffer);
                 g_l_buffer = NULL;
                 g_s_buffer = NULL;
                 return 0;
@@ -1431,22 +1443,20 @@ int oar_coding012_decode(const char *infile, const char *outfile, int fNewType)
             CloseHandle(in);
             CloseHandle(out);
             free_frequency();
-            free(g_l_buffer);
-            free(g_s_buffer);
             g_l_buffer = NULL;
             g_s_buffer = NULL;
             return 1;
         }
-        g_oar_thread_rate =
-            ((double)g_rc_all_size / (double)fsize) * 25.0;
+        if ((g_rc_all_size & 1023UL) == 0) {
+            g_oar_thread_rate =
+                ((double)g_rc_all_size / (double)fsize) * 25.0;
+        }
     }
 
     write_file_bytes(out, g_s_buffer, g_s_pos, &dummy);
     CloseHandle(in);
     CloseHandle(out);
     free_frequency();
-    free(g_l_buffer);
-    free(g_s_buffer);
     g_l_buffer = NULL;
     g_s_buffer = NULL;
     return 1;

@@ -1002,6 +1002,13 @@ static void set_progress_ui(const char *name, int rate)
     SendMessageA(dlgItem, PBM_SETPOS, (WPARAM)rate, 0);
 }
 
+static int can_inline_worker(void)
+{
+    return !IsWindow(g_oar_progress) &&
+           !IsWindow(g_oar_h_arc_extract) &&
+           !IsWindow(g_oar_h_arc_extract_ex);
+}
+
 static void add_file(HWND hMsgBoxOwner, HANDLE hFile, DWORD dwExeSize,
                      const char *FileName, int bDeleteOnClose,
                      const char *Dir)
@@ -1119,34 +1126,40 @@ static void add_file(HWND hMsgBoxOwner, HANDLE hFile, DWORD dwExeSize,
         args.filename = FileName;
         args.tempbase = tempBase;
         g_oar_sub_thread = NULL;
-        hThread = CreateThread(NULL, 0, add_file_thread_proc, &args, 0, &tid);
-        g_oar_sub_thread = hThread;
-        if (hThread) {
-            SetThreadPriority(hThread, g_oar_thread_priority);
-        }
-        lastRate = -1000;
-        exitcode = STILL_ACTIVE;
-        do {
-            rate = (int)(g_oar_thread_rate + 0.5);
-            if (rate != lastRate) {
-                lastRate = rate;
-                set_progress_ui(NULL, rate);
-            }
-            g_oar_extract_info.llWriteSize =
-                (ULONGLONG)((double)fileSize * g_oar_thread_rate / 100.0);
-            if (oar_send_arc_message(1)) {
-                g_oar_thread_flag = OAR_ERROR_USER_CANCEL;
-            }
-            Sleep(1);
-            do_events();
+        if (can_inline_worker()) {
+            add_file_thread_proc(&args);
+        } else {
+            hThread = CreateThread(NULL, 0, add_file_thread_proc, &args, 0, &tid);
+            g_oar_sub_thread = hThread;
             if (hThread) {
-                GetExitCodeThread(hThread, &exitcode);
+                SetThreadPriority(hThread, g_oar_thread_priority);
             } else {
-                exitcode = 0;
+                add_file_thread_proc(&args);
             }
-        } while (exitcode == STILL_ACTIVE);
-        g_oar_sub_thread = NULL;
-        if (hThread) CloseHandle(hThread);
+            lastRate = -1000;
+            exitcode = STILL_ACTIVE;
+            do {
+                rate = (int)(g_oar_thread_rate + 0.5);
+                if (rate != lastRate) {
+                    lastRate = rate;
+                    set_progress_ui(NULL, rate);
+                }
+                g_oar_extract_info.llWriteSize =
+                    (ULONGLONG)((double)fileSize * g_oar_thread_rate / 100.0);
+                if (oar_send_arc_message(1)) {
+                    g_oar_thread_flag = OAR_ERROR_USER_CANCEL;
+                }
+                Sleep(1);
+                do_events();
+                if (hThread) {
+                    GetExitCodeThread(hThread, &exitcode);
+                } else {
+                    exitcode = 0;
+                }
+            } while (exitcode == STILL_ACTIVE);
+            g_oar_sub_thread = NULL;
+            if (hThread) CloseHandle(hThread);
+        }
         if (g_oar_thread_flag) {
             DeleteFileA(temp0);
             DeleteFileA(temp1);
@@ -1736,29 +1749,35 @@ static void melt_file(HWND hMsgBoxOwner, HANDLE hFile, const char *MeltDirIn,
         args.msgbox_owner = hMsgBoxOwner;
         args.flags = (DWORD)(wCompAttr >> 13);
         g_oar_sub_thread = NULL;
-        hThread = CreateThread(NULL, 0, melt_file_thread_proc, &args, 0, &tid);
-        g_oar_sub_thread = hThread;
-        if (hThread) SetThreadPriority(hThread, g_oar_thread_priority);
-        lastRate = -1000;
-        exitcode = STILL_ACTIVE;
-        do {
-            rate = (int)(g_oar_thread_rate + 0.5);
-            if (rate != lastRate) {
-                lastRate = rate;
-                set_progress_ui(NULL, rate);
-            }
-            g_oar_extract_info.llWriteSize =
-                (ULONGLONG)((double)fileSize * g_oar_thread_rate / 100.0);
-            if (oar_send_arc_message(1)) {
-                g_oar_thread_flag = OAR_ERROR_USER_CANCEL;
-            }
-            Sleep(1);
-            do_events();
-            if (hThread) GetExitCodeThread(hThread, &exitcode);
-            else exitcode = 0;
-        } while (exitcode == STILL_ACTIVE);
-        g_oar_sub_thread = NULL;
-        if (hThread) CloseHandle(hThread);
+        if (can_inline_worker()) {
+            exitcode = melt_file_thread_proc(&args);
+        } else {
+            hThread = CreateThread(NULL, 0, melt_file_thread_proc, &args, 0, &tid);
+            g_oar_sub_thread = hThread;
+            if (hThread) SetThreadPriority(hThread, g_oar_thread_priority);
+            else exitcode = melt_file_thread_proc(&args);
+            lastRate = -1000;
+            if (hThread) exitcode = STILL_ACTIVE;
+            do {
+                if (hThread) {
+                    rate = (int)(g_oar_thread_rate + 0.5);
+                    if (rate != lastRate) {
+                        lastRate = rate;
+                        set_progress_ui(NULL, rate);
+                    }
+                    g_oar_extract_info.llWriteSize =
+                        (ULONGLONG)((double)fileSize * g_oar_thread_rate / 100.0);
+                    if (oar_send_arc_message(1)) {
+                        g_oar_thread_flag = OAR_ERROR_USER_CANCEL;
+                    }
+                    Sleep(1);
+                    do_events();
+                    GetExitCodeThread(hThread, &exitcode);
+                }
+            } while (hThread && exitcode == STILL_ACTIVE);
+            g_oar_sub_thread = NULL;
+            if (hThread) CloseHandle(hThread);
+        }
         if (exitcode == (DWORD)-1) {
             if (!g_oar_headless) {
                 copy_fixed(msg, sizeof(msg), comp_name);
