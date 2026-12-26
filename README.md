@@ -45,7 +45,6 @@ For a 32-bit x86 build matching the original DLL architecture:
 
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\VC98\Bin\VCVARS32.BAT"
-pushd \\roy-xp\c\devel\oar32
 build_msvc.bat
 ```
 
